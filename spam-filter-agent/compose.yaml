@@ -1,0 +1,22 @@
+name: spam-filter-agent
+
+services:
+  agent:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Resolve the shared Ollama container by service name on its Docker network.
+      OLLAMA_URL: http://ollama:11434
+    volumes:
+      # IMAP/SMTP credentials are supplied read-only to the unprivileged process.
+      - ./.env:/run/config/.env:ro
+    networks:
+      - ollama-shared
+
+networks:
+  ollama-shared:
+    external: true
+    # This name follows from `name: ollama-strix-halo` in the companion project.
+    name: ollama-strix-halo_default

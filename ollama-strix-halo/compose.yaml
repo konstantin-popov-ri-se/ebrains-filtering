@@ -1,0 +1,47 @@
+name: ollama-strix-halo
+
+services:
+  ollama:
+    # The ROCm variant contains Ollama's AMD GPU runtime. A digest can be added
+    # after testing a release if fully reproducible deployments are required.
+    image: ${OLLAMA_IMAGE:-ollama/ollama:rocm}
+    restart: unless-stopped
+
+    # Ollama must listen on all container interfaces for Docker port forwarding.
+    # The published port below is host-loopback-only unless OLLAMA_BIND is changed.
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+
+    # /dev/kfd is AMD's compute interface; /dev/dri contains the render devices.
+    # The official image supplies its ROCm user-space libraries, so no ROCm
+    # installation or library mounts from the Ubuntu host are necessary.
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+
+    # Shared-memory access helps GPU runtimes avoid restrictive container defaults.
+    ipc: host
+
+    # Keep the API on the host loopback interface by default. Binding to 0.0.0.0
+    # exposes an unauthenticated API to the network and requires external controls.
+    ports:
+      - "${OLLAMA_BIND:-127.0.0.1}:${OLLAMA_PORT:-11434}:11434"
+
+    # Model blobs and manifests survive container recreation and image upgrades.
+    volumes:
+      - ollama-models:/root/.ollama
+
+    # Use Ollama itself for health checking because the minimal image need not
+    # contain curl or wget. This command queries the container-local API.
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  ollama-models:

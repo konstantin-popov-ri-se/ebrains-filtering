@@ -1,0 +1,22 @@
+name: zammad-spam-filter-agent
+
+services:
+  agent:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Service DNS resolves through the shared Ollama project network.
+      OLLAMA_URL: http://ollama:11434
+    volumes:
+      # Mount credentials read-only; the agent needs no writable host files.
+      - ./.env:/run/config/.env:ro
+    networks:
+      - ollama-shared
+
+networks:
+  ollama-shared:
+    external: true
+    # Determined by `name: ollama-strix-halo` in the Ollama Compose project.
+    name: ollama-strix-halo_default
