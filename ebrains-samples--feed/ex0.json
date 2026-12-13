@@ -1,0 +1,65 @@
+{   
+  "schema_version": 1,
+  "ref": "zammad:87",
+  "ticket_number": "87",
+  "internal_id": 28,
+  "input": {
+    "subject": "Sample message subject",
+    "channel": "email",
+    "created_at": "2025-08-07T12:33:02+02:00",
+    "initial_group": null,
+    "contact": {
+      "name": "person# 03",
+      "organization": null,
+      "prior_ticket_count": 0,
+      "id": "person# 03"
+    },
+    "messages": [
+      {
+        "author_role": "agent",
+        "author": "person# 27 (JohnK)",
+        "visibility": "unknown",
+        "sent_at": "2026-01-13T16:57:34+01:00",
+        "body_text": "Do something to the group.\nAnd send it to Mr. Tick",
+        "attachments": [],
+        "source": "email"
+      },
+      {
+        "author_role": "agent",
+        "author": "person# 27 (JohnK)",
+        "visibility": "unknown",
+        "sent_at": "2026-01-14T09:06:37+01:00",
+        "body_text": "Message has been acknowledged. The ticket is closed now",
+        "attachments": [],
+        "source": "email"
+      }
+    ]
+  },
+  "labels": {
+    "spam": false,
+    "destination": "Routing",
+    "final_group": "Routing",
+    "final_state": "closed",
+    "label_final": true,
+    "priority": "normal",
+    "tags": [],
+    "owner": null,
+    "created_by_role": "customer",
+    "closed_at": "2026-01-14T09:06:28+01:00",
+    "first_response_at": "2025-08-07T13:19:41+02:00",
+    "article_count": 7
+  },
+  "provenance": {
+    "in_email": true,
+    "in_xlsx": true,
+    "xlsx_file": "2025 tickets--all--Created.xlsx",
+    "messages": "email notifications (Routing-group member view)",
+    "labels": "xlsx export snapshot",
+    "email_has_creation_event": false,
+    "email_state_reconstructed": {
+      "group": "Routing",
+      "state": "closed"
+    }
+  },
+  "split": "train"
+}
