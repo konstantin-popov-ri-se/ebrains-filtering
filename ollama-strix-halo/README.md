@@ -127,7 +127,8 @@ For best results:
 
 1. **Verify GPU offload first.** Never tune concurrency to compensate for accidental CPU inference.
 2. **Use quantized GGUF models distributed by Ollama.** Quantization reduces memory bandwidth pressure and allows larger models.
-3. **Keep a model loaded.** `OLLAMA_KEEP_ALIVE=30m` avoids repeated model-load latency; use `-1` to keep it loaded indefinitely if memory policy permits.
+3. **Keep a model loaded.** `OLLAMA_KEEP_ALIVE=30m` avoids repeated model-load latency; use `-1` to keep it loaded indefinitely if memory policy permits. Clients can override it per request: `spam-filter-agent` sends its own `OLLAMA_KEEP_ALIVE` (e.g. `-1`) and loads its model at startup, so mail arriving after a quiet period doesn't wait for a model load.
+   Clients should also agree on the context size (`num_ctx`): a request with a different context size than the loaded model's makes Ollama reload the model. `spam-filter-agent` uses 8192 tokens by default (`OLLAMA_NUM_CTX`).
 4. **Increase context gradually.** KV-cache memory grows with context length and parallelism.
 5. **Increase `OLLAMA_NUM_PARALLEL` only after measurement.** It can improve aggregate throughput but increases memory use and often worsens single-request latency.
 6. **Pin a tested image for production.** Replace `OLLAMA_IMAGE` with a version or digest after validation so upgrades are intentional.
