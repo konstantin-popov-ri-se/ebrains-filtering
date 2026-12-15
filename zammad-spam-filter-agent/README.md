@@ -4,6 +4,8 @@ Poll a Zammad intake group, classify tickets with a local Ollama model, route th
 
 ## Workflow
 
+Each pass pages through `GET /api/v1/tickets`, which returns only tickets the API token's user is permitted to read, and keeps the tickets of the group it needs. Zammad's group permissions therefore scope what the agent sees; ticket search and Elasticsearch are not used.
+
 For each ticket in the configured intake group, the agent:
 
 1. Reads the ticket title and public article bodies through Zammad's REST API.
@@ -26,7 +28,7 @@ A separate cleanup pass finds tickets in the spam group whose `updated_at` times
 - Three existing, active, distinct Zammad groups.
 - A Zammad API token with permissions to:
   - list groups;
-  - read and search tickets and articles;
+  - read tickets and articles in the intake and spam groups only;
   - update ticket groups;
   - create internal notes;
   - delete tickets if automatic cleanup is enabled.
@@ -46,7 +48,20 @@ Create these groups in Zammad, or choose your own names:
 
 Configure mail channels or other ticket creation flows to place unclassified requests in `Incoming`. Do not use that same group as a destination.
 
-Create a dedicated API token for a service account with only the required roles/permissions. Group-level permissions must cover all three groups. If deletion is not permitted, set `ZAMMAD_DELETE_SPAM=false` and use the spam group for manual review instead.
+Create a dedicated service-account user with the `ticket.agent` permission and no admin permissions, then create its API token (Profile → Token Access). Its **group permissions** decide which tickets the agent can see:
+
+| Group | Access | Why |
+|---|---|---|
+| `Incoming` | `full` (or `read` + `change`) | Read tickets, add the note, move them out |
+| `Spam` | `full` (or `read` + `change`, plus delete rights) | Find and delete expired spam |
+| `Support` | the least access Zammad accepts for moving a ticket in; try `create` | Destination only; the agent never reads it |
+| any other group | none | Keeps every scan short and the agent out of unrelated tickets |
+
+Because `/tickets` has no group filter, the agent pages through **every** ticket the token can read and discards other groups. If the token can read `Support` or other groups, their tickets, including closed ones, are paged through on every poll, and `ZAMMAD_MAX_SCAN_PAGES` may be reached before new intake tickets are seen. The agent logs a one-time warning for each visible group outside `Incoming`/`Spam`, and another warning whenever the page cap is hit.
+
+Check in staging that a move into `Support` succeeds with the access you grant there. If Zammad rejects it, raise that group's access and size `ZAMMAD_MAX_SCAN_PAGES` for the extra tickets.
+
+If deletion is not permitted, set `ZAMMAD_DELETE_SPAM=false` and use the spam group for manual review instead.
 
 Keep the spam group exclusively for disposable tickets. Any ticket left there long enough is eligible for permanent deletion.
 
@@ -157,7 +172,8 @@ The probability is the model's **self-reported confidence**, not a calibrated st
 | `OLLAMA_MODEL` | `llama3.1:8b` | Installed Ollama model |
 | `SPAM_THRESHOLD` | `0.50` | Probability at which a ticket is spam |
 | `POLL_SECONDS` | `60` | Delay between sequential polling passes |
-| `BATCH_SIZE` | `20` | Maximum intake and spam search results per pass |
+| `BATCH_SIZE` | `20` | Maximum intake and spam tickets handled per pass |
+| `ZAMMAD_MAX_SCAN_PAGES` | `50` | Maximum `/tickets` pages (100 tickets each) read per group scan |
 | `TICKET_MAX_CHARS` | `24000` | Maximum ticket text sent to Ollama |
 | `HTTP_TIMEOUT_SECONDS` | `120` | Zammad and Ollama request timeout |
 | `LLM_RETRIES` | `2` | Ollama retries after the first attempt |
@@ -170,9 +186,10 @@ Environment variables override `.env` values. Use `--env-file /path/to/file` for
 
 - Polling and model calls are sequential; no ticket is processed concurrently within one agent process.
 - Run only one active writer for the intake workflow to avoid competing routing decisions.
-- Zammad search results are limited by `BATCH_SIZE`; remaining tickets are handled in later passes.
+- Each scan stops once `BATCH_SIZE` matching tickets are found; remaining tickets are handled in later passes.
+- Scan cost grows with the number of tickets the token can read, not only with intake or spam volume. Keep its group access narrow.
 - Malformed model responses and API failures leave intake tickets available for retry.
-- A ticket may be changed by another user between search and update. Exclusive workflow ownership is recommended.
+- A ticket may be changed by another user between the scan and the update. Exclusive workflow ownership is recommended.
 - Cleanup confirms current group and timestamp immediately before deletion, but this is not a distributed transaction.
 - Disabling `ZAMMAD_DELETE_SPAM` leaves all spam tickets for manual review.
 - With `DRY_RUN=true`, the same tickets and deletion candidates appear repeatedly because no state changes occur.
@@ -185,4 +202,4 @@ Environment variables override `.env` values. Use `--env-file /path/to/file` for
 python3 -m unittest discover -s tests -v
 ```
 
-Tests cover model-response validation, public/internal article selection, HTML cleanup, and fail-closed retention decisions. They do not replace staging tests against your actual Zammad permissions and version.
+Tests cover model-response validation, public/internal article selection, HTML cleanup, fail-closed retention decisions, and permission-scoped group scanning (pagination, filtering, warnings). They do not replace staging tests against your actual Zammad permissions and version.

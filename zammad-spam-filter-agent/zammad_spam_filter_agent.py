@@ -17,6 +17,9 @@
 # The agent is an API client with permissions supplied by its Zammad API token.
 # The token's role must be able to read groups/tickets/articles, update groups,
 # create internal notes, and delete spam tickets when retention cleanup is enabled.
+# Group scoping relies on Zammad permissions, not on search: the token's user should
+# be able to read only the intake and spam groups, so GET /tickets returns little
+# else. Elasticsearch is neither required nor used by any request in this module.
 #
 # Data types shared by the main components:
 #   - Config is an immutable dataclass containing validated runtime settings;
@@ -39,7 +42,7 @@
 #     move updates Zammad's updated_at timestamp; later edits postpone deletion;
 #   - using updated_at avoids a separate state database and survives agent restarts;
 #   - operators should not use the spam group for tickets they intend to preserve;
-#   - another user or automation can move/update a ticket between search and action;
+#   - another user or automation can move/update a ticket between scan and action;
 #   - Zammad provides no compare-and-swap operation here, so exclusive ownership of
 #     the intake/spam workflows is strongly recommended for predictable behavior;
 #   - API acceptance of deletion is treated as success, but backups remain necessary.
@@ -57,7 +60,8 @@
 #
 # Zammad API contract used by this implementation:
 #   - GET /groups returns group objects with numeric id, string name, active flag;
-#   - GET /tickets/search?query=group_id:N&limit=M returns ticket objects;
+#   - GET /tickets?page=P&per_page=M returns a page of tickets the token may read,
+#     ordered by the server (ascending ID in current releases), empty past the end;
 #   - GET /ticket_articles/by_ticket/N returns articles for one ticket;
 #   - GET /tickets/N provides fresh state before a destructive retention action;
 #   - PUT /tickets/N changes group_id and creates the supplied internal article;
@@ -65,6 +69,7 @@
 # These are server-version behaviors rather than locally enforced schema guarantees.
 # Every response therefore receives at least a top-level type check before use.
 # Unexpected top-level shapes are errors, while malformed list entries are skipped.
+# Ticket lists are filtered by group_id locally because /tickets has no group filter.
 # Numeric IDs are converted immediately at action boundaries to reject bad values.
 #
 # Why routing uses a group update instead of a new ticket:
@@ -89,14 +94,16 @@
 #   - an Ollama retry has no Zammad side effects and is therefore safe to repeat;
 #   - a failed PUT can have an ambiguous outcome if the server applied the update
 #     before a network failure, so operators should inspect such tickets if needed;
-#   - a moved ticket normally disappears from the next intake search automatically;
+#   - a moved ticket normally disappears from the next intake scan automatically;
 #   - a crash after PUT but before local log completion does not corrupt Zammad state;
 #   - DELETE is not blindly retried inside the client, reducing repeated destruction;
 #   - no distributed lock exists, so multiple active agent replicas are unsupported.
 #
 # Resource bounds and scheduling assumptions:
-#   - one process handles at most BATCH_SIZE intake candidates per search pass;
+#   - one process handles at most BATCH_SIZE intake candidates per scan pass;
 #   - one process also handles at most BATCH_SIZE spam candidates per cleanup pass;
+#   - each scan reads at most ZAMMAD_MAX_SCAN_PAGES pages of visible tickets, so a
+#     token that can read extra groups makes every poll slower and may hide work;
 #   - large backlogs drain over multiple polls rather than one unbounded transaction;
 #   - each model call covers one ticket, keeping latency and failure scope localized;
 #   - article count itself is not bounded, but final prompt character count is bounded;
@@ -126,6 +133,8 @@ from pathlib import Path
 from typing import Any
 
 LOG = logging.getLogger("zammad-spam-filter")
+# Requested tickets per /tickets page; Zammad may cap this lower on the server side.
+TICKET_PAGE_SIZE = 100
 
 
 class ConfigurationError(ValueError):
@@ -250,6 +259,8 @@ class Config:
     # Poll and batch values bound sequential API/model work.
     poll_seconds: int
     batch_size: int
+    # Page cap bounds how many visible tickets one group scan may read.
+    max_scan_pages: int
     # Article text is bounded to protect model context and processing time.
     ticket_max_chars: int
     # Network operations have explicit timeouts to avoid indefinite blocking.
@@ -291,6 +302,8 @@ class Config:
             spam_threshold=env_float("SPAM_THRESHOLD", 0.5, 0.0, 1.0),
             poll_seconds=env_int("POLL_SECONDS", 60),
             batch_size=env_int("BATCH_SIZE", 20),
+            # 50 pages of up to 100 tickets covers 5000 visible tickets per scan.
+            max_scan_pages=env_int("ZAMMAD_MAX_SCAN_PAGES", 50),
             ticket_max_chars=env_int("TICKET_MAX_CHARS", 24000, 1000),
             http_timeout=env_int("HTTP_TIMEOUT_SECONDS", 120),
             llm_retries=env_int("LLM_RETRIES", 2, 0),
@@ -493,7 +506,7 @@ class OllamaClassifier:
 # Higher-level workflow methods deal in ticket/group IDs rather than raw URLs.
 # Zammad's token value is placed in its documented Token authorization scheme.
 # JSON Accept and Content-Type headers are sent consistently on every request.
-# Query dictionaries use urlencode so search syntax cannot break URL structure.
+# Query dictionaries use urlencode so parameter values cannot break URL structure.
 # Request payloads are encoded once as UTF-8 JSON when a body is required.
 # urllib's context parameter applies certificate policy to HTTPS connections.
 # HTTP URLs do not use TLS even when a context exists; production should use HTTPS.
@@ -506,7 +519,12 @@ class OllamaClassifier:
 # Group resolution removes inactive groups from consideration by default.
 # Duplicate active group names would be resolved to the last server-returned entry;
 # installations should use unique names because routing configuration is name-based.
-# Ticket search is constrained server-side by group and client-side by limit.
+# Ticket scans rely on Zammad's permission scope: /tickets lists only readable tickets.
+# The client then keeps one group's tickets, because /tickets cannot filter by group.
+# Tickets seen from other groups mean the token is broader than needed; each such
+# group is reported once per process so operators can narrow the role's group access.
+# Pagination ends on an empty page rather than a short page, because the server may
+# cap per_page below the requested size and a short page is then not the last one.
 # Article retrieval deliberately returns public and internal records for later filtering.
 # Fresh ticket reads are reserved for deletion safety rather than every routing update.
 # route_ticket combines the group mutation and audit article in one PUT payload.
@@ -518,6 +536,8 @@ class ZammadClient:
     def __init__(self, config: Config) -> None:
         # Retain immutable policy for URL, token, CA, and timeout on every call.
         self.config = config
+        # Unexpected visible groups already logged, so warnings are not repeated per poll.
+        self.reported_groups: set[int] = set()
         # A verifying default context is used even when a custom CA is unnecessary.
         if config.zammad_verify_tls:
             # cafile=None loads system trust; a supplied file supports private CAs.
@@ -531,7 +551,7 @@ class ZammadClient:
         url = self.config.zammad_url + "/api/v1" + path
         # Empty/None query dictionaries leave the base endpoint unchanged.
         if query:
-            # urlencode handles search punctuation and prevents raw query concatenation.
+            # urlencode escapes parameter values and prevents raw query concatenation.
             url += "?" + urllib.parse.urlencode(query)
         # GET and DELETE normally have no body; updates carry UTF-8 JSON.
         data = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -580,13 +600,46 @@ class ZammadClient:
                 result[str(group.get("name", ""))] = int(group["id"])
         return result
 
-    def search_tickets(self, group_id: int, limit: int) -> list[dict[str, Any]]:
-        # Zammad search accepts field queries such as group_id:3.
-        result = self.request("GET", "/tickets/search", query={"query": f"group_id:{group_id}", "limit": limit})
+    def list_tickets(self, page: int) -> list[dict[str, Any]]:
+        # Zammad returns only tickets in groups the token's user is permitted to read.
+        result = self.request("GET", "/tickets", query={"page": page, "per_page": TICKET_PAGE_SIZE})
         if not isinstance(result, list):
-            raise RuntimeError("Zammad ticket search response was not a list")
+            raise RuntimeError("Zammad ticket list response was not a list")
         # Filtering malformed entries avoids failing the entire batch on one bad value.
         return [ticket for ticket in result if isinstance(ticket, dict)]
+
+    def group_tickets(self, group_id: int, limit: int, expected: frozenset[int]) -> list[dict[str, Any]]:
+        # Matches keep server order; seen IDs drop duplicates caused by shifting pages.
+        matches: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        # Pages are numbered from one; the cap bounds work when the token sees too much.
+        for page in range(1, self.config.max_scan_pages + 1):
+            tickets = self.list_tickets(page)
+            # Only an empty page proves that every visible ticket has been read.
+            if not tickets:
+                return matches
+            for ticket in tickets:
+                # Tickets without numeric id/group_id cannot be routed and are skipped.
+                try:
+                    ticket_id = int(ticket["id"])
+                    ticket_group = int(ticket["group_id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                # A group outside the workflow means the token's group access is too broad.
+                if ticket_group not in expected and ticket_group not in self.reported_groups:
+                    self.reported_groups.add(ticket_group)
+                    LOG.warning("Token can read tickets in group %d; restrict its group access to intake and spam", ticket_group)
+                # Keep only the requested group, once per ticket ID.
+                if ticket_group != group_id or ticket_id in seen:
+                    continue
+                seen.add(ticket_id)
+                matches.append(ticket)
+                # Stop paging as soon as the batch is full; the rest wait for later polls.
+                if len(matches) >= limit:
+                    return matches
+        # Reaching the cap means some tickets were never examined in this pass.
+        LOG.warning("Ticket scan for group %d stopped after %d pages (ZAMMAD_MAX_SCAN_PAGES)", group_id, self.config.max_scan_pages)
+        return matches
 
     def articles(self, ticket_id: int) -> list[dict[str, Any]]:
         # by_ticket returns all articles; ticket_to_prompt selects public ones only.
@@ -700,7 +753,7 @@ def spam_expired(ticket: dict[str, Any], retention_seconds: int, now: datetime) 
 # Failed intake tickets remain in their source group because no update was confirmed.
 # Cleanup performs no model calls and therefore still works when Ollama is offline.
 # Cleanup can also be disabled independently to support manual spam quarantine review.
-# Fresh pre-delete reads protect against tickets moved or edited since the search.
+# Fresh pre-delete reads protect against tickets moved or edited since the scan.
 # Deletion counters include dry-run candidates, matching the intake counter convention.
 @dataclass(frozen=True)
 class Groups:
@@ -708,6 +761,11 @@ class Groups:
     intake: int
     ham: int
     spam: int
+
+    @property
+    def scanned(self) -> frozenset[int]:
+        # Only intake and spam are read; the processing group is a write-only destination.
+        return frozenset({self.intake, self.spam})
 
 
 def resolve_groups(client: ZammadClient, config: Config) -> Groups:
@@ -725,13 +783,13 @@ def resolve_groups(client: ZammadClient, config: Config) -> Groups:
 def process_intake(client: ZammadClient, classifier: OllamaClassifier, config: Config, groups: Groups) -> tuple[int, int]:
     processed = 0
     failed = 0
-    # Search is repeated each poll so tickets moved away do not remain in the queue.
-    tickets = client.search_tickets(groups.intake, config.batch_size)
-    # Tickets are processed sequentially in the order returned by Zammad search.
+    # Scan is repeated each poll so tickets moved away do not remain in the queue.
+    tickets = client.group_tickets(groups.intake, config.batch_size, groups.scanned)
+    # Tickets are processed sequentially in the order returned by Zammad's list.
     for ticket in tickets:
         # Convert once for article, routing, and log API calls on this ticket.
         ticket_id = int(ticket["id"])
-        # Failure scope begins after ID extraction; malformed IDs fail the whole search pass.
+        # group_tickets already rejected non-numeric IDs, so this conversion cannot fail.
         try:
             # Articles are fetched separately from ticket metadata by Zammad's API.
             articles = client.articles(ticket_id)
@@ -763,10 +821,10 @@ def cleanup_spam(client: ZammadClient, config: Config, groups: Groups) -> tuple[
     if not config.delete_spam:
         return deleted, failed
     # Cleanup uses the same batch bound as intake to limit work per polling cycle.
-    tickets = client.search_tickets(groups.spam, config.batch_size)
+    tickets = client.group_tickets(groups.spam, config.batch_size, groups.scanned)
     # A single batch clock makes retention comparisons mutually consistent.
     now = datetime.now(timezone.utc)
-    # Search order does not affect the independent age predicate for each ticket.
+    # Scan order does not affect the independent age predicate for each ticket.
     for candidate in tickets:
         # The numeric ID is used for both fresh reads and possible deletion.
         ticket_id = int(candidate["id"])

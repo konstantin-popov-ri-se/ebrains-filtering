@@ -1,8 +1,12 @@
+import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from zammad_spam_filter_agent import (
     ClassificationError,
+    Config,
+    ZammadClient,
     html_to_text,
     parse_classification,
     spam_expired,
@@ -55,6 +59,44 @@ class RetentionTests(unittest.TestCase):
         self.assertFalse(spam_expired({"updated_at": now.isoformat()}, 60, now))
         self.assertFalse(spam_expired({}, 0, now))
         self.assertFalse(spam_expired({"updated_at": "invalid"}, 0, now))
+
+
+class FakeZammad(ZammadClient):
+    # Serves fixed /tickets pages instead of performing HTTP requests.
+    def __init__(self, pages, max_pages=50):
+        env = {"ZAMMAD_URL": "https://z.example", "ZAMMAD_TOKEN": "t", "ZAMMAD_MAX_SCAN_PAGES": str(max_pages)}
+        with mock.patch.dict(os.environ, env):
+            super().__init__(Config.from_env())
+        self.pages = pages
+        self.requested = []
+
+    def list_tickets(self, page):
+        self.requested.append(page)
+        return self.pages[page - 1] if page <= len(self.pages) else []
+
+
+class GroupScanTests(unittest.TestCase):
+    def test_filters_by_group_across_pages_until_empty_page(self):
+        # A short first page must not end the scan; only the empty third page does.
+        client = FakeZammad([[{"id": 1, "group_id": 1}, {"id": 2, "group_id": 2}], [{"id": 3, "group_id": 1}]])
+        tickets = client.group_tickets(1, 10, frozenset({1, 2}))
+        self.assertEqual([t["id"] for t in tickets], [1, 3])
+        self.assertEqual(client.requested, [1, 2, 3])
+
+    def test_stops_at_batch_limit_and_skips_malformed_and_duplicates(self):
+        pages = [[{"id": 1, "group_id": 1}, {"id": "x", "group_id": 1}, {"id": 4}], [{"id": 1, "group_id": 1}, {"id": 5, "group_id": 1}], [{"id": 6, "group_id": 1}]]
+        client = FakeZammad(pages)
+        tickets = client.group_tickets(1, 2, frozenset({1}))
+        self.assertEqual([t["id"] for t in tickets], [1, 5])
+        self.assertEqual(client.requested, [1, 2])
+
+    def test_warns_once_per_unexpected_group_and_respects_page_cap(self):
+        client = FakeZammad([[{"id": 1, "group_id": 9}], [{"id": 2, "group_id": 9}], [{"id": 3, "group_id": 1}]], max_pages=2)
+        with self.assertLogs("zammad-spam-filter", "WARNING") as logs:
+            self.assertEqual(client.group_tickets(1, 10, frozenset({1})), [])
+        self.assertEqual(sum("group 9" in line for line in logs.output), 1)
+        self.assertTrue(any("ZAMMAD_MAX_SCAN_PAGES" in line for line in logs.output))
+        self.assertEqual(client.requested, [1, 2])
 
 
 if __name__ == "__main__":
