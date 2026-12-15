@@ -76,6 +76,65 @@ predictions of the current score version (`--score-version`, `logodds-v2`) count
   ROC and precision-recall curves, calibration), light and dark. `python3 test_spam_report.py`
   tests it on synthetic predictions.
 
+### Checking the labels (`label_check.py`)
+
+Lists tickets whose spam label is probably wrong, from the models' combined judgement, for checking
+by hand; it changes nothing. Each model's log-odds are calibrated (Platt scaling, cross-fitted over
+5 groups of tickets) and averaged with weight AUC - 0.5; the mean is calibrated once more. Two lists,
+sorted by the estimated probability that the label is wrong: labelled spam but probably legitimate,
+and labelled legitimate but probably spam. Refs, splits and numbers only.
+
+```bash
+python3 label_check.py $D/rq1/preds2.jsonl --out-dir $D/rq1/label-check
+```
+
+The estimates learn from the labels they question, so the order is the reliable part; the number of
+tickets above 0.5 is the better count of likely wrong labels. `python3 test_label_check.py` tests it
+with planted wrong labels.
+
+### Reviewing the flagged labels (`label_review.py`, `label_revise.py`, `label_update_tickets.py`)
+
+Three tools around one append-only decisions log (format in `review_common.py`). The review tools
+show ticket text, so run them on the data machine only; none of them sends anything anywhere.
+
+```bash
+python3 label_review.py  $T --suspects $D/rq1/label-check --list spam --decisions $D/rq1/review.decisions.jsonl
+python3 label_review.py  $T --suspects $D/rq1/label-check --list legit --decisions $D/rq1/review.decisions.jsonl
+python3 label_revise.py  $T --decisions $D/rq1/review.decisions.jsonl --history
+python3 label_revise.py  $T --decisions $D/rq1/review.decisions.jsonl --list spam --only changed --suspects $D/rq1/label-check
+python3 label_update_tickets.py $T --decisions $D/rq1/review.decisions.jsonl --out $D/rq1/tickets-reviewed.jsonl
+```
+
+(`$T` = the tickets.jsonl the label check was made on.)
+
+- `label_review.py` goes over the undecided flagged tickets of one list (`spam`: labelled spam,
+  probably legitimate; `legit`: the reverse), most suspicious first. Keys: `s` spam, `l` legitimate,
+  Enter next, `a` annotate, `u` undo the decision, `b` back, `f` full text, `q` quit.
+- `label_revise.py` goes over decisions already made (same keys), or prints the log (`--history`).
+- `label_update_tickets.py` writes the new tickets file: same tickets, same structure, only
+  `labels.spam` changed where a decision says so, no annotations; unchanged lines are copied byte for
+  byte. Its manifest (`--out` + `.manifest.json`) records the input, log and output with their
+  SHA-256 and lists each changed ticket.
+- The log is bound to its tickets file by SHA-256: every tool stops on another file (unless
+  `--allow-changed-input`, which is logged). Problems the checksum can't catch are reported, and such
+  decisions are not applied. Every record carries its UTC time; nothing in the log is ever changed.
+- Grouping several tickets into one decision is not offered yet; the review loop works on units of
+  one ticket, so a grouping rule can be added in `make_units()` without changing the log or the tools.
+
+`python3 test_label_review.py` tests all three on fictitious tickets.
+
+### Rerunning the report on reviewed labels (`preds_relabel.py`)
+
+```bash
+python3 preds_relabel.py $T $D/rq1/tickets-reviewed.jsonl $D/rq1/preds2.jsonl --out $D/rq1/preds2-reviewed.jsonl
+python3 spam_report.py $D/rq1/preds2-reviewed.jsonl
+```
+
+Takes the label difference between the original and reviewed tickets files (checked against the
+reviewed file's manifest by SHA-256) and writes a copy of the predictions with `expected_spam`
+following the reviewed labels; nothing else changes and no model is rerun. Rows already relabelled,
+and rows from other data, are counted and left alone. `python3 test_preds_relabel.py` tests it.
+
 Rerunning one model (e.g. gpt-oss:20b, whose answers were cut off at 64 output tokens): answers cut
 off are now retried once with 1,024 tokens, and `--redo` classifies tickets already done again; the
 report uses the latest prediction per ticket.
