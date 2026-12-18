@@ -5,6 +5,7 @@ from unittest import mock
 
 from zammad_spam_filter_agent import (
     ClassificationError,
+    PROMPT_TEMPLATE,
     Config,
     ZammadClient,
     html_to_text,
@@ -25,6 +26,14 @@ class ClassificationTests(unittest.TestCase):
         for value in ["text", "[]", '{"spam_probability": true}', '{"spam_probability": 2}']:
             with self.subTest(value=value), self.assertRaises(ClassificationError):
                 parse_classification(value, 0.5)
+
+
+class PromptTemplateTests(unittest.TestCase):
+    def test_format_keeps_json_example_and_inserts_ticket_with_braces(self):
+        # Regression: unescaped JSON braces made format() raise KeyError.
+        prompt = PROMPT_TEMPLATE.format(ticket='Ticket title: {"x": 1} {ticket}')
+        self.assertIn('{"spam_probability": 0.0, "reason": "brief explanation"}', prompt)
+        self.assertIn('Ticket title: {"x": 1} {ticket}', prompt)
 
 
 class TicketTextTests(unittest.TestCase):
